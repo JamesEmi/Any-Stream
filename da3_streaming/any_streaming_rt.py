@@ -48,6 +48,7 @@ from loop_utils.gps_utils import (
     umeyama_alignment,
 )
 from evaluation.pose_utils import load_poses, save_poses
+from adapters.predictions import Predictions  # lightweight numpy dataclass (for ff-cache replay)
 
 from rerun_logging import HAS_RERUN, RerunLogger, build_logger
 
@@ -127,7 +128,10 @@ def depth_to_point_cloud_vectorized(depth, intrinsics, extrinsics, device=None):
 
 class Any_StreamingRT:
     def __init__(self, image_dir, save_dir, config, gps_csv=None, poses=None,
-                 frame_stride=1, viz: RerunLogger = None):
+                 frame_stride=1, viz: RerunLogger = None,
+                 ff_cache_dir=None, save_ff=False, ff_replay=False,
+                 rrd_max_points=3_000_000, per_frame_stride=1, log_map_every=1,
+                 per_chunk_max_points=0):
         self.config = config
         self.poses_path = poses
         self.frame_stride = max(1, int(frame_stride))
@@ -147,6 +151,23 @@ class Any_StreamingRT:
         self.img_dir = image_dir
         self.img_list = None
         self.output_dir = save_dir
+
+        # Feed-forward prediction cache: persist per-chunk model outputs so the
+        # alignment→GPS-PGO→logging tail can be replayed without re-running the
+        # (expensive) neural inference. Enables fast GPS-PGO tuning + regenerating
+        # RRDs with pre/post-PGO clouds & trajectories.
+        self.save_ff = bool(save_ff)
+        self.ff_replay = bool(ff_replay)
+        self.ff_cache_dir = ff_cache_dir or os.path.join(save_dir, "ff_cache")
+        if self.save_ff and not self.ff_replay:
+            os.makedirs(self.ff_cache_dir, exist_ok=True)
+
+        # Rerun (.rrd) verbosity knobs — viz-only, do not affect reconstruction /
+        # saved poses / npz dumps. Defaults reproduce the original heavy logging.
+        self.rrd_max_points = int(rrd_max_points)       # cap for all pointcloud logs
+        self.per_frame_stride = int(per_frame_stride)   # per-frame img/depth/conf every Nth (0=off)
+        self.log_map_every = int(log_map_every)         # merged map/pointcloud every N chunks (0=final only)
+        self.per_chunk_max_points = int(per_chunk_max_points)  # cap each chunks/{ci}/pointcloud (0=uncapped)
 
         self.result_output_dir = os.path.join(save_dir, "results_output")
         self.pcd_dir = os.path.join(save_dir, "pcd")
@@ -188,7 +209,12 @@ class Any_StreamingRT:
         self._acc_frame_c2w_local: list = []  # list of [K,4,4] c2w in chunk-local coords (for PGO recompute)
         self.acc_frame_global_indices: list = []  # list of global frame indices (flattened)
 
-        if model_type == "DA3":
+        if self.ff_replay:
+            # Replay mode: predictions come from the feed-forward cache, so skip
+            # loading the neural model entirely (no GPU / checkpoint needed).
+            self.model = None
+            print("[replay] feed-forward cache mode — skipping neural model load.")
+        elif model_type == "DA3":
             with open(self.config["Weights"]["DA3_CONFIG"]) as f:
                 config = json.load(f)
             self.model = DepthAnything3(**config)
@@ -248,7 +274,90 @@ class Any_StreamingRT:
 
         print("init done.")
 
+    # ── Feed-forward cache (save/replay of per-chunk model predictions) ──────
+    def _ff_meta_path(self):
+        return os.path.join(self.ff_cache_dir, "meta.json")
+
+    def _ff_meta(self, n_images, n_chunks):
+        return {
+            "chunk_size": int(self.chunk_size),
+            "overlap": int(self.overlap),
+            "frame_stride": int(self.frame_stride),
+            "n_images": int(n_images),
+            "n_chunks": int(n_chunks),
+            "model": str(self.config["Weights"]["model"]),
+            "image_dir": os.path.abspath(self.img_dir),
+        }
+
+    def _save_ff_meta(self, n_images, n_chunks):
+        os.makedirs(self.ff_cache_dir, exist_ok=True)
+        with open(self._ff_meta_path(), "w") as f:
+            json.dump(self._ff_meta(n_images, n_chunks), f, indent=2)
+
+    def _check_ff_meta(self, n_images, n_chunks):
+        """On replay, verify the cache was built with the same chunking so cached
+        chunk_{k} lines up with this run's chunk k. Fail loud on mismatch."""
+        mp = self._ff_meta_path()
+        if not os.path.exists(mp):
+            raise FileNotFoundError(
+                f"[replay] No feed-forward cache meta at {mp}. "
+                f"Run once with --save_ff_cache first."
+            )
+        with open(mp) as f:
+            saved = json.load(f)
+        want = self._ff_meta(n_images, n_chunks)
+        for k in ("chunk_size", "overlap", "frame_stride", "n_images", "n_chunks"):
+            if saved.get(k) != want[k]:
+                raise ValueError(
+                    f"[replay] cache/{k}={saved.get(k)} != current {k}={want[k]}. "
+                    f"The cache was built with different chunking; rebuild it with "
+                    f"--save_ff_cache under the current config."
+                )
+
+    def _save_chunk_cache(self, path, p):
+        """Persist one chunk's feed-forward Predictions (compressed). depth stays
+        float32 (alignment/scale precision); conf/world_points → float16 to save
+        space; images uint8; mask bool."""
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        arrs = dict(
+            depth=np.asarray(p.depth, dtype=np.float32),
+            conf=np.asarray(p.conf, dtype=np.float16),
+            extrinsics=np.asarray(p.extrinsics, dtype=np.float32),
+            intrinsics=np.asarray(p.intrinsics, dtype=np.float32),
+            processed_images=np.asarray(p.processed_images, dtype=np.uint8),
+        )
+        if getattr(p, "mask", None) is not None:
+            arrs["mask"] = np.asarray(p.mask, dtype=bool)
+        if getattr(p, "world_points", None) is not None:
+            arrs["world_points"] = np.asarray(p.world_points, dtype=np.float16)
+        np.savez_compressed(path, **arrs)
+
+    def _load_chunk_cache(self, path, chunk_idx):
+        if not os.path.exists(path):
+            raise FileNotFoundError(
+                f"[replay] Missing feed-forward cache for chunk {chunk_idx}: {path}. "
+                f"Run once with --save_ff_cache first."
+            )
+        d = np.load(path)
+        return Predictions(
+            depth=d["depth"].astype(np.float32),
+            conf=d["conf"].astype(np.float32),
+            extrinsics=d["extrinsics"].astype(np.float32),
+            intrinsics=d["intrinsics"].astype(np.float32),
+            processed_images=d["processed_images"],
+            mask=(d["mask"] if "mask" in d.files else None),
+            world_points=(d["world_points"].astype(np.float32)
+                          if "world_points" in d.files else None),
+        )
+
     def _infer_chunk(self, image_paths, chunk_idx):
+        cache_path = os.path.join(self.ff_cache_dir, f"chunk_{chunk_idx:04d}.npz")
+        if self.ff_replay:
+            predictions = self._load_chunk_cache(cache_path, chunk_idx)
+            print(f"  [chunk {chunk_idx}] replay from cache  "
+                  f"mean depth: {np.mean(predictions.depth):.3f}")
+            return predictions
+
         print(f"Loaded {len(image_paths)} images")
 
         ref_view_strategy = self.config["Model"]["ref_view_strategy"]
@@ -295,6 +404,8 @@ class Any_StreamingRT:
         with open(self.log_file, "a") as f:
             f.write(f"chunk_{chunk_idx}_infer: {infer_time:.2f}s\n")
         torch.cuda.empty_cache()
+        if self.save_ff:
+            self._save_chunk_cache(cache_path, predictions)
         return predictions
 
     def _align_chunks(self, pred1, pred2, chunk_idx):
@@ -462,30 +573,88 @@ class Any_StreamingRT:
 
         return pts_valid, cols_valid, cam_pos, frame_paths
     
-    def _log_to_rerun(self):
+    def _log_to_rerun(self, chunk_idx=None, force_map=False):
         if not self.acc_pts:
             return
-        all_pts  = np.concatenate(self.acc_pts,  axis=0)
-        all_cols = np.concatenate(self.acc_cols, axis=0)
-
-        # Cap for Rerun perf
-        max_pts = 3_000_000
-        if len(all_pts) > max_pts:
-            idx = np.random.choice(len(all_pts), size=max_pts, replace=False)
-            all_pts  = all_pts[idx]
-            all_cols = all_cols[idx]
-
         self.viz.set_time("stable_time", self._rr_time)
         self._rr_time += 1
-        self.viz.pointcloud("map/pointcloud", (R_Z_UP @ all_pts.T).T, all_cols)
-        print(f"  [rerun] {len(all_pts):,} pts logged  "
-              f"(total acc: {sum(len(p) for p in self.acc_pts):,})")
+
+        # Merged map cloud: heavy. Gate its cadence (log_map_every) — the rolling
+        # trajectory below is tiny and always logs. force_map=True for the final call.
+        log_map = force_map or (
+            self.log_map_every and chunk_idx is not None
+            and (chunk_idx % self.log_map_every == 0)
+        )
+        if log_map:
+            all_pts  = np.concatenate(self.acc_pts,  axis=0)
+            all_cols = np.concatenate(self.acc_cols, axis=0)
+            if len(all_pts) > self.rrd_max_points:
+                idx = np.random.choice(len(all_pts), size=self.rrd_max_points, replace=False)
+                all_pts  = all_pts[idx]
+                all_cols = all_cols[idx]
+            self.viz.pointcloud("map/pointcloud", (R_Z_UP @ all_pts.T).T, all_cols)
+            print(f"  [rerun] {len(all_pts):,} pts logged  "
+                  f"(total acc: {sum(len(p) for p in self.acc_pts):,})")
 
         # Rolling predicted trajectory (model frame, white)
         if self.acc_cam_positions:
             traj = np.concatenate(self.acc_cam_positions, axis=0).astype(np.float32)
             traj_viz = (R_Z_UP @ traj.T).T
             self.viz.trajectory("trajectories/pred", traj_viz, COLOR_PRED)
+
+    @staticmethod
+    def _chunk_color(chunk_idx: int):
+        """Distinct hue per chunk (golden-ratio spacing) so adjacent chunk
+        clouds / trajectories — and the seams between them — are separable."""
+        import colorsys
+        h = (chunk_idx * 0.6180339887) % 1.0
+        r, g, b = colorsys.hsv_to_rgb(h, 0.65, 1.0)
+        return (int(r * 255), int(g * 255), int(b * 255))
+
+    def _log_chunk_debug(self, chunk_idx, pts_world, cols, cam_pos_world, s_rel, s_abs):
+        """Log this chunk's OWN pointcloud + camera trajectory on dedicated Rerun
+        entity paths, plus the relative/cumulative scale timeseries, so inter-chunk
+        scale drift and boundary seams are directly inspectable (toggle chunks in
+        the Rerun tree; watch scale/s_abs for monotonic drift).
+
+        When Model.save_debug_info is set, also dump a per-chunk .npz (pts, cols,
+        cam_pos, s_rel, s_abs) under <save_dir>/chunks/ for offline analysis.
+        """
+        self.viz.set_time("stable_time", self._rr_time)
+        # Scale-drift smoking gun: relative (per-transition) and cumulative scale.
+        self.viz.scalar("scale/s_rel", float(s_rel))
+        self.viz.scalar("scale/s_abs", float(s_abs))
+
+        color = self._chunk_color(chunk_idx)
+        if len(pts_world) > 0:
+            # Viz-only cap: all per-chunk entities render at once, so an uncapped
+            # set can exceed Rerun's ~2-3M budget and hang. The npz dump below keeps
+            # full points. (0 = uncapped.)
+            pts_viz, cols_viz = pts_world, cols
+            if self.per_chunk_max_points and len(pts_viz) > self.per_chunk_max_points:
+                idx = np.random.choice(len(pts_viz), size=self.per_chunk_max_points, replace=False)
+                pts_viz, cols_viz = pts_viz[idx], cols[idx]
+            self.viz.pointcloud(
+                f"chunks/{chunk_idx:03d}/pointcloud",
+                (R_Z_UP @ pts_viz.T).T, cols_viz,
+            )
+        if len(cam_pos_world) > 0:
+            self.viz.trajectory(
+                f"chunks/{chunk_idx:03d}/traj",
+                (R_Z_UP @ cam_pos_world.T).T, color, static=True,
+            )
+
+        if self.config["Model"].get("save_debug_info", False):
+            chunk_dir = os.path.join(self.output_dir, "chunks")
+            os.makedirs(chunk_dir, exist_ok=True)
+            np.savez_compressed(
+                os.path.join(chunk_dir, f"chunk_{chunk_idx:03d}.npz"),
+                pts=np.asarray(pts_world, dtype=np.float32),
+                cols=np.asarray(cols, dtype=np.uint8),
+                cam_pos=np.asarray(cam_pos_world, dtype=np.float32),
+                s_rel=np.float32(s_rel),
+                s_abs=np.float32(s_abs),
+            )
 
     def _compute_gps_alignment(self):
         """
@@ -536,7 +705,7 @@ class Any_StreamingRT:
         """Log GPS-aligned point cloud and trajectories to Rerun."""
         global_pts, global_cols = self._apply_gps_transform(s_gps, R_gps, t_gps)
 
-        max_pts = 3_000_000
+        max_pts = self.rrd_max_points
         if len(global_pts) > max_pts:
             idx = np.random.choice(len(global_pts), size=max_pts, replace=False)
             global_pts = global_pts[idx]
@@ -901,8 +1070,12 @@ class Any_StreamingRT:
             n_poses = min(poses.shape[0], gps_pos_all.shape[0])
             gps_pos_all[:n_poses] = poses[:n_poses, :3, 3].astype(np.float64)
         elif self.gps_interp is not None:
-            # drone - interpolate gps csv per frame via timestamp
-            gps_cov_all = np.full((gps_pos_all.shape[0], 3, 3), np.nan, dtype=np.float64) 
+            # drone - interpolate gps csv per frame via timestamp.
+            # Per-frame covariance is only needed when NOT using the isotropic
+            # fallback (GPS_PGO.gps_cov_isotropic).
+            use_isotropic = pgo_cfg.get("gps_cov_isotropic", False)
+            if not use_isotropic:
+                gps_cov_all = np.full((gps_pos_all.shape[0], 3, 3), np.nan, dtype=np.float64)
             # gfi_to_path maps global-frame-index → image path (for ts extraction).
             gfi_to_path = {
                 gfi: self.frame_image_paths[i]
@@ -915,14 +1088,15 @@ class Any_StreamingRT:
                 e, n, u = self.gps_interp(ts)
                 if np.isfinite(e) and np.isfinite(n) and np.isfinite(u):
                     gps_pos_all[gfi] = [float(e), float(n), float(u)]
-                    cov = self.gps_interp.covariance(ts)
-                    if cov is None:
-                        raise RuntimeError(
-                            f"GPS CSV path active but no position_covariance at ts={ts}. "
-                            f"Ensure the GPS CSV includes covariance columns and "
-                            f"build_enu_interpolator exposes .covariance(ts)."
-                        )
-                    gps_cov_all[gfi] = np.asarray(cov, dtype=np.float64).reshape(3, 3)
+                    if not use_isotropic:
+                        cov = self.gps_interp.covariance(ts)
+                        if cov is None:
+                            raise RuntimeError(
+                                f"GPS CSV path active but no position_covariance at ts={ts}. "
+                                f"Ensure the GPS CSV includes covariance columns and "
+                                f"build_enu_interpolator exposes .covariance(ts)."
+                            )
+                        gps_cov_all[gfi] = np.asarray(cov, dtype=np.float64).reshape(3, 3)
 
         else:
             print("  [GPS-PGO-Sim3] No GPS source (poses=None, gps_interp=None). Skipping.")
@@ -1107,6 +1281,14 @@ class Any_StreamingRT:
               f"(size={self.chunk_size}, overlap={self.overlap}, "
               f"step={self.chunk_size - self.overlap})")
 
+        # Feed-forward cache bookkeeping (see _infer_chunk).
+        if self.ff_replay:
+            self._check_ff_meta(len(img_list), n_chunks)
+            print(f"[replay] using feed-forward cache at {self.ff_cache_dir}")
+        elif self.save_ff:
+            self._save_ff_meta(len(img_list), n_chunks)
+            print(f"[save_ff] caching feed-forward predictions to {self.ff_cache_dir}")
+
         s_abs = 1.0
         R_abs = np.eye(3, dtype=np.float32)
         t_abs = np.zeros(3, dtype=np.float32)
@@ -1117,6 +1299,7 @@ class Any_StreamingRT:
 
             cur_pred = self._infer_chunk(chunk_paths, chunk_idx)
 
+            s_rel = 1.0  # chunk 0 has no predecessor; relative scale is identity
             if chunk_idx > 0:
                 s_rel, R_rel, t_rel = self._align_chunks(self.prev_predictions, cur_pred, chunk_idx)
                 self.sim3_list.append((s_rel, R_rel, t_rel))
@@ -1132,6 +1315,11 @@ class Any_StreamingRT:
                 self._acc_chunk_sim3.append((chunk_idx, s_abs, R_abs, t_abs))
             self.acc_cam_positions.append(cam_pos)
             self.frame_image_paths.extend(frame_paths)
+
+            # Per-chunk debug logging: this chunk's cloud + traj on their own Rerun
+            # entity paths, plus scale/s_rel & scale/s_abs, so inter-chunk scale
+            # drift and boundary seams are directly visible.
+            self._log_chunk_debug(chunk_idx, pts, cols, cam_pos, s_rel, s_abs)
 
             # Collect per-frame c2w poses for evaluation (da3_streaming convention).
             n_frames = len(cur_pred.depth)
@@ -1169,14 +1357,14 @@ class Any_StreamingRT:
                 except Exception as e:
                     print(f"  [GPS-vis] Skipped chunk {chunk_idx}: {e}")
 
-            self._log_to_rerun()
+            self._log_to_rerun(chunk_idx=chunk_idx)
 
             # Per-frame image + depth + confidence, on a dedicated "frame_idx"
             # timeline so each frame is scrubbable independently of the
             # per-chunk "stable_time" timeline used for trajectories/pointcloud.
             # frame_paths/global_indices cover only non-overlap frames; sl
             # slices cur_pred.{depth,conf} to match.
-            if frame_paths:
+            if frame_paths and self.per_frame_stride:
                 try:
                     from PIL import Image as PILImage
                     depth_np = np.asarray(cur_pred.depth[sl])   # [K, H, W]
@@ -1184,6 +1372,9 @@ class Any_StreamingRT:
                     K_pred_np = np.asarray(cur_pred.intrinsics[sl])  # [K, 3, 3]
                     K_prior = self._intrinsics_prior  # (3,3) or None
                     for local_i, (fp, gfi) in enumerate(zip(frame_paths, global_indices)):
+                        # Viz stride: log per-frame image/depth/conf every Nth global frame.
+                        if self.per_frame_stride > 1 and (int(gfi) % self.per_frame_stride != 0):
+                            continue
                         self.viz.set_time("frame_idx", int(gfi))
                         img = PILImage.open(fp).convert("RGB")
                         self.viz.image("camera/image", np.array(img))
@@ -1216,7 +1407,8 @@ class Any_StreamingRT:
                             height=h_pin,
                             width=w_pin,
                         )
-                        self.viz.image("map/camera/pinhole/rgb", np.array(img))
+                        # (dropped redundant map/camera/pinhole/rgb — same pixels
+                        #  as camera/image; a second full RGB copy per frame.)
                 except Exception as e:
                     print(f"  [rerun] per-frame log failed: {e}")
 
@@ -1244,6 +1436,10 @@ class Any_StreamingRT:
         print(f"Alignment:  {self.total_align_time:.2f}s")
         print(f"Wall time:  {total_time:.2f}s")
         print(f"Per image:  {self.total_infer_time / len(img_list):.3f}s")
+
+        # Guarantee one final merged map/pointcloud log (covers log_map_every=0,
+        # where the per-chunk map logs were skipped in the loop).
+        self._log_to_rerun(force_map=True)
 
         # Save baseline poses (before PGO)
         baseline_pose_path = os.path.join(self.output_dir, "poses_pred_baseline.txt")
@@ -1297,7 +1493,7 @@ class Any_StreamingRT:
                 if self.acc_pts:
                     all_pts  = np.concatenate(self.acc_pts,  axis=0)
                     all_cols = np.concatenate(self.acc_cols, axis=0)
-                    max_pts = 3_000_000
+                    max_pts = self.rrd_max_points
                     if len(all_pts) > max_pts:
                         idx = np.random.choice(len(all_pts), size=max_pts, replace=False)
                         all_pts  = all_pts[idx]
@@ -1325,7 +1521,7 @@ class Any_StreamingRT:
                         if self.acc_pts:
                             all_pts  = np.concatenate(self.acc_pts,  axis=0)
                             all_cols = np.concatenate(self.acc_cols, axis=0)
-                            max_pts = 3_000_000
+                            max_pts = self.rrd_max_points
                             if len(all_pts) > max_pts:
                                 idx = np.random.choice(len(all_pts), size=max_pts, replace=False)
                                 all_pts  = all_pts[idx]
@@ -1430,6 +1626,30 @@ if __name__ == "__main__":
     parser.add_argument("--frame_stride", type=int, default=1,
                         help="Subsample input images (and aligned GT) by taking every Nth frame. "
                              "Default 1 = no downsampling. Example: stride=30 on a 30 Hz sequence → 1 Hz.")
+    parser.add_argument("--save_ff_cache", action="store_true",
+                        help="Save per-chunk feed-forward predictions to the feed-forward cache dir "
+                             "(--ff_cache_dir, default <output_dir>/ff_cache) so the alignment→GPS-PGO→"
+                             "logging tail can later be replayed without re-running inference.")
+    parser.add_argument("--replay", action="store_true",
+                        help="Replay from the feed-forward cache: skip model load + inference, load "
+                             "cached predictions, and re-run alignment→GPS-PGO→logging. Fast GPS-PGO "
+                             "tuning loop; regenerates the RRD with pre/post-PGO clouds & trajectories.")
+    parser.add_argument("--ff_cache_dir", type=str, default=None,
+                        help="Feed-forward cache directory (default: <output_dir>/ff_cache). Point at an "
+                             "existing cache to --replay into a fresh --output_dir without re-inferring.")
+    # ── Rerun (.rrd) verbosity — viz only; does NOT affect poses/npz/reconstruction.
+    parser.add_argument("--viz_light", action="store_true",
+                        help="Small RRD preset: rrd_max_points=750k, per_frame_stride=5, log_map_every=0 "
+                             "(final map only), per_chunk_max_points=100k. Individual flags override.")
+    parser.add_argument("--rrd_max_points", type=int, default=None,
+                        help="Cap for every pointcloud log (merged/per-chunk/global). Default 3_000_000.")
+    parser.add_argument("--per_frame_stride", type=int, default=None,
+                        help="Log per-frame image/depth/conf every Nth frame; 0 disables. Default 1.")
+    parser.add_argument("--log_map_every", type=int, default=None,
+                        help="Log merged map/pointcloud every N chunks during the loop; 0 = final only. Default 1.")
+    parser.add_argument("--per_chunk_max_points", type=int, default=None,
+                        help="Cap each chunks/{ci}/pointcloud (viz only; npz keeps full). 0 = uncapped. "
+                             "Worth setting on many-chunk runs (Rerun hangs above ~2-3M points total).")
     RerunLogger.add_cli_args(parser)  # adds --rr-addr, --save etc; must be called before parse_args
     args = parser.parse_args()
 
@@ -1463,9 +1683,21 @@ if __name__ == "__main__":
     if config["Model"]["align_lib"] == "numba":
         warmup_numba()
 
+    # Resolve RRD verbosity: --viz_light preset, individual flags override.
+    _viz = dict(rrd_max_points=3_000_000, per_frame_stride=1, log_map_every=1, per_chunk_max_points=200_000)
+    if args.viz_light:
+        _viz.update(rrd_max_points=750_000, per_frame_stride=5, log_map_every=0, per_chunk_max_points=100_000)
+    for k in _viz:
+        v = getattr(args, k)
+        if v is not None:
+            _viz[k] = v
+
     streamer = Any_StreamingRT(args.image_dir, args.output_dir, config,
                                gps_csv=args.gps_csv, poses=args.poses,
-                               frame_stride=args.frame_stride, viz=viz)
+                               frame_stride=args.frame_stride, viz=viz,
+                               ff_cache_dir=args.ff_cache_dir,
+                               save_ff=args.save_ff_cache, ff_replay=args.replay,
+                               **_viz)
     streamer.run()
 
     del streamer
